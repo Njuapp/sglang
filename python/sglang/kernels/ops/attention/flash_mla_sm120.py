@@ -24,6 +24,7 @@ import triton.language as tl
 
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.device import is_float4_e2m1fn_x2
 
 logger = logging.getLogger(__name__)
 _is_hip = is_hip()
@@ -663,6 +664,18 @@ def _validate_flashinfer_sparse_mla_backend(
 ) -> bool:
     selected = {prefill_impl, decode_impl}
     uses_flashinfer_sparse_mla = "flashinfer_sparse_mla" in selected
+    if is_float4_e2m1fn_x2(kv_cache_dtype):
+        if (
+            model_arch not in _GLM_DSA_MODEL_ARCHS
+            or device_sm_major != 12
+            or _is_hip
+            or selected != {"flashinfer_sparse_mla"}
+        ):
+            raise ValueError(
+                "DSA NVFP4 requires GLM on SM120/SM121 and flashinfer_sparse_mla "
+                "for both prefill and decode."
+            )
+        return True
     is_glm_sm12_fp8 = (
         model_arch in _GLM_DSA_MODEL_ARCHS
         and device_sm_major == 12
@@ -701,7 +714,7 @@ def flashinfer_sparse_mla_forward(
     kv_cache: torch.Tensor,
     indices: torch.Tensor,
     seq_lens: torch.Tensor,
-    workspace_buffer: torch.Tensor,
+    workspace_buffer: torch.Tensor | None,
     *,
     page_size: int,
     kv_cache_dim: int,
@@ -710,16 +723,32 @@ def flashinfer_sparse_mla_forward(
     qk_rope_head_dim: int,
     sm_scale: float,
     skip_softmax_threshold_scale_factor: float | None,
+    nvfp4_runner=None,
+    kv_global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run FlashInfer's SM120 sparse MLA kernel on SGLang's packed DSA cache."""
+    pages = kv_cache.view(torch.uint8).view(-1, 1, page_size, kv_cache_dim)
+    if nvfp4_runner is not None:
+        if skip_softmax_threshold_scale_factor is not None:
+            raise ValueError("GLM DSA NVFP4 does not support skip-softmax")
+        output = q.new_empty((*q.shape[:-1], kv_lora_rank))
+        nvfp4_runner.run(
+            q,
+            pages,
+            indices,
+            output,
+            float(sm_scale),
+            kv_global_scale=kv_global_scale,
+            topk_length=seq_lens,
+        )
+        return output
+
     from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
 
     topk = indices.shape[1]
     result = trtllm_batch_decode_with_kv_cache_mla(
         query=q.unsqueeze(1),
-        kv_cache=kv_cache.view(torch.uint8)
-        .view(-1, page_size, kv_cache_dim)
-        .unsqueeze(1),
+        kv_cache=pages,
         workspace_buffer=workspace_buffer,
         qk_nope_head_dim=qk_nope_head_dim,
         kv_lora_rank=kv_lora_rank,
