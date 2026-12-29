@@ -1736,6 +1736,82 @@ class TestInt8MambaCheckpointCompatibility(unittest.TestCase):
         )
 
 
+class TestGlmDsaNvfp4(CustomTestCase):
+    @staticmethod
+    def _resolve(
+        *,
+        arch="GlmMoeDsaForCausalLM",
+        rope=64,
+        sink=False,
+        attention_backend="dsa",
+        **options,
+    ):
+        from sglang.srt.arg_groups.overrides import (
+            _dsa_kv_cache_dtype_default,
+            _dsa_split_backend_resolution,
+            run_post_process_pass,
+        )
+
+        args = ServerArgs(
+            model_path="dummy",
+            attention_backend=attention_backend,
+            kv_cache_dtype="nvfp4",
+            **options,
+        )
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=[arch],
+                index_topk=2048,
+                kv_lora_rank=512,
+                qk_rope_head_dim=rope,
+                learnable_sink=sink,
+            ),
+            attention_arch=AttentionArch.MLA,
+        )
+        run_post_process_pass(args, _dsa_kv_cache_dtype_default)
+        run_post_process_pass(args, _dsa_split_backend_resolution)
+        handle_nvfp4_prefill_kv_dequant_dtype(args)
+        handle_kv4_compatibility(args)
+        return args
+
+    @override_platform(
+        is_cuda=True,
+        is_sm120=True,
+        is_hip=False,
+        is_npu=False,
+        is_xpu=False,
+        is_mlu=False,
+    )
+    @patch("torch.cuda.get_device_capability", return_value=(12, 0))
+    def test_packed_layout_must_match_both_attention_phases(self, _capability):
+        args = self._resolve()
+        for phase in ("prefill", "decode"):
+            self.assertEqual(
+                resolution_result(args, f"dsa_{phase}_backend"), "flashinfer_sparse_mla"
+            )
+            self.assertIsNone(resolution_result(args, f"{phase}_attention_backend"))
+        for options in (
+            dict(arch="DeepseekV32ForCausalLM"),
+            dict(rope=0),
+            dict(sink=True),
+            dict(attention_backend="flashinfer"),
+            dict(enable_lmcache=True),
+            dict(enable_deterministic_inference=True),
+            dict(dsa_prefill_backend="triton_sparse_mla"),
+            dict(dsa_decode_backend="trtllm"),
+            dict(prefill_attention_backend="flashinfer"),
+            dict(prefill_kv_cache_dequant_dtype="fp8_e4m3"),
+            dict(enable_unified_memory=True),
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self._resolve(**options)
+        with (
+            override_platform(is_sm120=False, is_sm100=True),
+            self.assertRaises(ValueError),
+        ):
+            self._resolve()
+
+
 class TestKV4Compatibility(unittest.TestCase):
     def setUp(self):
         self._use_mla_backend_patcher = patch(

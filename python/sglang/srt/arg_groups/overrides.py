@@ -557,6 +557,18 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
     return declared
 
 
+def supports_glm_dsa_nvfp4(hf_config: Any) -> bool:
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    return (
+        get_platform().is_sm120
+        and hf_config.architectures[0] == "GlmMoeDsaForCausalLM"
+        and is_deepseek_dsa(hf_config)
+        and (hf_config.kv_lora_rank, hf_config.qk_rope_head_dim) == (512, 64)
+        and not getattr(hf_config, "learnable_sink", False)
+    )
+
+
 @register_post_process
 def _dsa_kv_cache_dtype_default(view: Any) -> dict:
     """Default DSA KV-cache dtype before resolving split attention backends."""
@@ -640,6 +652,13 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
         )
     if kv_cache_dtype == "bf16":
         kv_cache_dtype = "bfloat16"
+    if kv_cache_dtype == "nvfp4":
+        if view.attention_backend != "dsa" or not supports_glm_dsa_nvfp4(hf_config):
+            raise ValueError(
+                "DSA NVFP4 requires --attention-backend dsa and GLM on SM120/SM121 "
+                "with 512 latent and 64 RoPE dimensions."
+            )
+        return {}
     assert kv_cache_dtype in [
         "bfloat16",
         "fp8_e4m3",
@@ -864,10 +883,10 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     user_set_decode = view.dsa_decode_backend is not None
     declared: Dict[str, Any] = {}
     model_arch = hf_config.architectures[0]
-    is_glm_sm12_fp8 = (
+    is_glm_sm12_quantized = (
         model_arch == "GlmMoeDsaForCausalLM"
         and major == 12
-        and kv_cache_dtype == "fp8_e4m3"
+        and kv_cache_dtype in ("fp8_e4m3", "nvfp4")
         and not get_platform().is_hip
     )
 
@@ -886,14 +905,14 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
             capability=(major, minor),
         )
 
-    if is_glm_sm12_fp8 and not hisparse_fp8_kpool:
+    if is_glm_sm12_quantized and not hisparse_fp8_kpool:
         backend = "flashinfer_sparse_mla"
         if not user_set_prefill:
             declared["dsa_prefill_backend"] = backend
         if not user_set_decode:
             declared["dsa_decode_backend"] = backend
         logger.warning(
-            "Set DSA backends for GLM FP8 KV Cache on SM120/SM121: "
+            f"Set DSA backends for GLM {kv_cache_dtype} KV cache on SM120/SM121: "
             f"prefill={backend}, decode={backend}."
         )
         return declared
