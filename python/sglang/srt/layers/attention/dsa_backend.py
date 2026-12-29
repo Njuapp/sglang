@@ -160,6 +160,7 @@ from sglang.srt.utils import (
     is_xpu,
     print_warning_once,
 )
+from sglang.srt.utils.device import is_float4_e2m1fn_x2
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _IS_GFX95 = is_gfx95_supported()
@@ -173,6 +174,7 @@ if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
 
     from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.mem_cache.kv.router import KVLayer
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.spec_info import SpecInput
 
@@ -1359,7 +1361,22 @@ class DeepseekSparseAttnBackend(
             index_kpool=self.dsa_index_kpool,
         )
 
-        if uses_flashinfer_sparse_mla:
+        self._nvfp4_runner = None
+        if uses_flashinfer_sparse_mla and is_float4_e2m1fn_x2(self.kv_cache_dtype):
+            try:
+                from flashinfer.mla._sparse_mla_glm_nvfp4_sm120 import (
+                    SparseMLAGlmNvfp4Sm120Wrapper,
+                )
+            except ImportError as exc:
+                raise ImportError(
+                    "GLM DSA NVFP4 requires FlashInfer with the SM120 sparse MLA "
+                    "NVFP4 wrapper (flashinfer-ai/flashinfer#6280)."
+                ) from exc
+
+            # The wrapper owns the split and LSE buffers referenced by CUDA graphs.
+            self._nvfp4_runner = SparseMLAGlmNvfp4Sm120Wrapper(device=self.device)
+            self.workspace_buffer = None
+        elif uses_flashinfer_sparse_mla:
             self.workspace_buffer = get_buffer(
                 "dsa_flashinfer_sparse_mla_workspace",
                 lambda: torch.zeros(
@@ -3124,7 +3141,8 @@ class DeepseekSparseAttnBackend(
             )
 
         # Do absorbed multi-latent attention (MLA path)
-        kv_cache = self.kv_layers.read(layer.layer_id).key()
+        kv_layer = self.kv_layers.read(layer.layer_id)
+        kv_cache = kv_layer.key()
         dcp_gathered = metadata.dcp_gathered_prefill
         if dcp_gathered:
             # The caller all-gathered the prefix and appended this extend's KV.
@@ -3400,6 +3418,7 @@ class DeepseekSparseAttnBackend(
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 page_table_1 = topk_indices
             return self._forward_flashinfer_sparse_mla(
+                kv_layer=kv_layer,
                 q_all=q_all,
                 kv_cache=kv_cache,
                 page_table_1=page_table_1,
@@ -3543,7 +3562,8 @@ class DeepseekSparseAttnBackend(
                 )
 
         # Do absorbed multi-latent attention
-        kv_cache = self.kv_layers.read(layer.layer_id).key()
+        kv_layer = self.kv_layers.read(layer.layer_id)
+        kv_cache = kv_layer.key()
         if q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
             q_rope = q_rope.view(
@@ -3611,6 +3631,7 @@ class DeepseekSparseAttnBackend(
             if q_all is None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             return self._forward_flashinfer_sparse_mla(
+                kv_layer=kv_layer,
                 q_all=q_all,
                 kv_cache=kv_cache,
                 page_table_1=page_table_1,
@@ -4203,6 +4224,7 @@ class DeepseekSparseAttnBackend(
 
     def _forward_flashinfer_sparse_mla(
         self,
+        kv_layer: KVLayer,
         q_all: torch.Tensor,
         kv_cache: torch.Tensor,
         page_table_1: torch.Tensor,
@@ -4214,8 +4236,11 @@ class DeepseekSparseAttnBackend(
             flashinfer_sparse_mla_forward,
         )
 
-        assert self.workspace_buffer is not None
         return flashinfer_sparse_mla_forward(
+            nvfp4_runner=self._nvfp4_runner,
+            kv_global_scale=(
+                kv_layer.kv_scales()[0] if self._nvfp4_runner is not None else None
+            ),
             q=q_all,
             kv_cache=kv_cache,
             indices=page_table_1,
