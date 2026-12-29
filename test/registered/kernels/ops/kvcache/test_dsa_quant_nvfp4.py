@@ -102,6 +102,69 @@ class TestDsaNvfp4Cache(CustomTestCase):
                 graph.replay()
                 self.assertTrue(torch.equal(cache, expected))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_pool_routes_both_writers_and_preserves_scales(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.mem_cache.nvfp4_dsa_pool import (
+            NVFP4DSATokenToKVPool,
+            load_dsa_k_scales,
+        )
+        from sglang.srt.runtime_context import get_context
+
+        layer = SimpleNamespace(layer_id=2, k_scale_float=0.003)
+        model = SimpleNamespace(
+            layers=[SimpleNamespace(self_attn=SimpleNamespace(attn_mqa=layer))]
+        )
+        scales = load_dsa_k_scales(model, start_layer=2, layer_num=2, device="cuda")
+        torch.testing.assert_close(scales, torch.tensor([0.003, 1.0], device="cuda"))
+        with get_context().override_server_args(page_size=64):
+            pool = NVFP4DSATokenToKVPool(
+                size=64,
+                page_size=64,
+                dtype=torch.float4_e2m1fn_x2,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                layer_num=2,
+                device="cuda",
+                index_head_dim=128,
+                enable_memory_saver=False,
+                kv_cache_dim=416,
+                start_layer=2,
+                end_layer=4,
+                global_scales=scales,
+            )
+            keys = torch.randn(2, 1, 576, dtype=torch.bfloat16, device="cuda")
+            loc = torch.tensor([5, 66], device="cuda")
+            self.assertEqual(pool.get_kv_size_bytes(), 2 * 128 * (416 + 132) + 8)
+            for dest in (2, 3):
+                expected, decoded = _reference(
+                    keys[..., :512], keys[..., 512:], scales[dest - 2]
+                )
+                pool.set_kv_buffer(layer, loc, keys, keys, layer_id_override=dest)
+                self.assertTrue(
+                    torch.equal(pool.get_key_buffer(dest)[loc, 0], expected)
+                )
+                pool.get_key_buffer(dest).zero_()
+                pool.set_mla_kv_buffer(
+                    layer, loc, keys[..., :512], keys[..., 512:], layer_id_override=dest
+                )
+                self.assertTrue(
+                    torch.equal(pool.get_key_buffer(dest)[loc, 0], expected)
+                )
+                actual = pool.get_mla_kv_buffer(
+                    layer, loc, torch.float32, layer_id_override=dest
+                )
+                self.assertTrue(torch.equal(torch.cat(actual, dim=-1)[:, 0], decoded))
+            pool._create_buffers()
+            self.assertEqual(
+                pool.get_kv_scale_buffer(2)[0].data_ptr(), scales.data_ptr()
+            )
+            self.assertAlmostEqual(pool.get_kv_scale_buffer(2)[0].item(), 0.003)
+            layer.k_scale_float = 0
+            with self.assertRaises(ValueError):
+                load_dsa_k_scales(model, start_layer=2, layer_num=2, device="cuda")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -90,6 +90,27 @@ class TestDefaultConfigurator(CustomTestCase):
             config = cfg.calculate_pool_sizes(available_bytes, page_size)
         return mr, cfg, config
 
+    def test_dsa_nvfp4_row_budget_includes_rope_and_index_once(self):
+        import torch
+
+        mr = _make_model_runner(self, num_layers=2, use_mla_backend=True, page_size=64)
+        _configure_dsa_model(mr)
+        mr.kv_cache_dtype = torch.float4_e2m1fn_x2
+        mr.kv_cache_dtype_str = "nvfp4"
+        budget = 2 * 128 * (256 + 32 + 128 + 132)
+        with (
+            mock_cpu_env(kv_size=1),
+            patch("sglang.srt.utils.device.is_cuda", return_value=True),
+        ):
+            cfg = _make_configurator(mr)
+            self.assertEqual(
+                cfg.calculate_pool_sizes(budget, page_size=64).max_total_num_tokens, 128
+            )
+            self.assertEqual(
+                cfg.calculate_pool_sizes(budget - 1, page_size=64).max_total_num_tokens,
+                64,
+            )
+
     def test_memory_utilization(self):
         """Memory used should be <= available and within 1% of available."""
         available = 10_000_000

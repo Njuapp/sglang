@@ -22,7 +22,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
-from sglang.srt.utils.device import is_hip, is_npu
+from sglang.srt.utils.device import is_float4_e2m1fn_x2, is_hip, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_cache_configurator.configurator import (
@@ -146,6 +146,13 @@ def calculate_mla_kv_cache_dim(
     # For non-DSA models, MLA kv cache dim is simply kv_lora_rank + qk_rope_head_dim
     if not is_dsa_model:
         return kv_cache_dim
+
+    if is_float4_e2m1fn_x2(kv_cache_dtype):
+        from sglang.kernels.ops.kvcache.dsa_quant_nvfp4 import NVFP4_DSA_ROW_BYTES
+
+        if (kv_lora_rank, qk_rope_head_dim) != (512, 64):
+            raise ValueError("DSA NVFP4 requires 512 latent and 64 RoPE dimensions")
+        return NVFP4_DSA_ROW_BYTES
 
     # TRTLLM and Prims-TS use the raw MLA KV layout. In disaggregated serving
     # only the backend for the local role determines the local pool layout; the

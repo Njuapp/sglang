@@ -2890,6 +2890,33 @@ class KVCacheConfigurator:
         if indexpool_layer_ids:
             pool_kwargs["indexpool_layer_ids"] = indexpool_layer_ids
             pool_kwargs["indexpool_mrope"] = indexpool_mrope
+        if is_float4_e2m1fn_x2(self.kv_cache_dtype):
+            from sglang.srt.mem_cache.nvfp4_dsa_pool import (
+                NVFP4DSATokenToKVPool,
+                load_dsa_k_scales,
+            )
+
+            if self.kv_cache_dtype_str != "nvfp4":
+                raise ValueError("DSA FP4 requires --kv-cache-dtype nvfp4")
+            if (
+                PoolCls is not DSATokenToKVPool
+                or get_memory().enable_hisparse
+                or get_memory().enable_hierarchical_cache
+                or get_disagg().disaggregation_mode != "null"
+                or get_parallel().dcp_enabled
+                or self.use_fabric_backend
+            ):
+                raise ValueError(
+                    "DSA NVFP4 requires a local pool without HiSparse, HiCache, "
+                    "disaggregation, DCP, KV sharding, or layer splitting."
+                )
+            PoolCls = NVFP4DSATokenToKVPool
+            pool_kwargs["global_scales"] = load_dsa_k_scales(
+                self.model,
+                start_layer=self.layer_info.start_layer,
+                layer_num=self.layer_info.num_effective_layers,
+                device=self.device,
+            )
         token_to_kv_pool = PoolCls(
             max_total_num_tokens,
             page_size=self.pool_page_size,
