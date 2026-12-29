@@ -29,6 +29,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.numerics import e2m1_nibbles_to_f32
 from sglang.kernels.ops.attention.decode_attention import (
     _GROUPED_BLOCK_H,
     _MAX_SPLIT_PROGRAMS,
@@ -46,22 +47,6 @@ _TORCH_TO_TL_DTYPE = {
     torch.float16: tl.float16,
     torch.float32: tl.float32,
 }
-
-
-@triton.jit
-def _e2m1_nibbles_to_f32(nib):
-    """Convert 4-bit E2M1 nibbles (int32 in 0..15) to float32 without SFU exp2."""
-    sign = (nib & 8) << 28
-    mag = nib & 7
-    # mag == 0 -> 0.0 (0x00000000)
-    # mag == 1 -> 0.5 (0x3F000000)
-    # mag in 2..7 -> (0x3F000000 + (mag << 22)) == {1.0, 1.5, 2.0, 3.0, 4.0, 6.0}
-    mag_bits = tl.where(
-        mag >= 2,
-        0x3F000000 + (mag << 22),
-        tl.where(mag == 1, 0x3F000000, 0),
-    )
-    return (sign | mag_bits).to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -87,8 +72,8 @@ def _dequant_fp4_mx_row_1d(
     BLOCK_GROUPS: tl.constexpr = BLOCK_D // 16
     packed_i32 = packed_bytes.to(tl.int32).reshape(BLOCK_GROUPS, 8)
     scale_f32 = _ue8m0_to_f32(scale_bytes).reshape(BLOCK_GROUPS, 1)
-    lo = _e2m1_nibbles_to_f32(packed_i32 & 15) * scale_f32
-    hi = _e2m1_nibbles_to_f32((packed_i32 >> 4) & 15) * scale_f32
+    lo = e2m1_nibbles_to_f32(packed_i32 & 15) * scale_f32
+    hi = e2m1_nibbles_to_f32((packed_i32 >> 4) & 15) * scale_f32
     return tl.interleave(lo, hi).reshape(BLOCK_D)
 
 
@@ -103,8 +88,8 @@ def _dequant_fp4_mx_tile_2d(
     BLOCK_GROUPS: tl.constexpr = BLOCK_D // 16
     packed_i32 = packed_bytes.to(tl.int32).reshape(BLOCK_N, BLOCK_GROUPS, 8)
     scale_f32 = _ue8m0_to_f32(scale_bytes).reshape(BLOCK_N, BLOCK_GROUPS, 1)
-    lo = _e2m1_nibbles_to_f32(packed_i32 & 15) * scale_f32
-    hi = _e2m1_nibbles_to_f32((packed_i32 >> 4) & 15) * scale_f32
+    lo = e2m1_nibbles_to_f32(packed_i32 & 15) * scale_f32
+    hi = e2m1_nibbles_to_f32((packed_i32 >> 4) & 15) * scale_f32
     return tl.interleave(lo, hi).reshape(BLOCK_N, BLOCK_D)
 
 

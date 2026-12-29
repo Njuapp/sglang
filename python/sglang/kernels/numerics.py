@@ -137,3 +137,19 @@ __all__ = [
     "silu_approx_f32",
     "silu_f32",
 ]
+
+
+@triton.jit
+def e2m1_nibbles_to_f32(nib):
+    """Convert 4-bit E2M1 nibbles (int32 in 0..15) to float32 without SFU exp2."""
+    sign = (nib & 8) << 28
+    mag = nib & 7
+    # mag == 0 -> 0.0 (0x00000000)
+    # mag == 1 -> 0.5 (0x3F000000)
+    # mag in 2..7 -> (0x3F000000 + (mag << 22)) == {1.0, 1.5, 2.0, 3.0, 4.0, 6.0}
+    mag_bits = tl.where(
+        mag >= 2,
+        0x3F000000 + (mag << 22),
+        tl.where(mag == 1, 0x3F000000, 0),
+    )
+    return (sign | mag_bits).to(tl.float32, bitcast=True)
