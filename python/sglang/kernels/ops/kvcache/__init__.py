@@ -94,3 +94,12 @@ register_op(
     spec.CUDA_ONLY,
     module="peer_page_gather",
 )
+
+for _fn in ("set_mla_kv_buffer_nvfp4", "get_mla_kv_buffer_nvfp4"):
+    register_op(
+        f"kvcache.{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_SM89_PLUS,
+        module="dsa_quant_nvfp4",
+    )
+del _fn
