@@ -14,7 +14,11 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
     use_mla_backend,
 )
-from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
+from sglang.srt.arg_groups.overrides import (
+    declare_resolution,
+    resolution_result,
+    supports_glm_dsa_nvfp4,
+)
 from sglang.srt.configs.hybrid_arch import mambaish_config, tracks_exact_state_depth
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.environ import envs
@@ -62,7 +66,17 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
             )
         return
 
-    # NVFP4 decode runs only on trtllm_mha, which is not batch-invariant. This
+    if cfg.attention_backend == "dsa":
+        # Sparse MLA reads the packed rows directly in both phases.
+        if cfg.enable_deterministic_inference:
+            raise ValueError("DSA NVFP4 does not support deterministic inference.")
+        if requested_dtype != "auto":
+            raise ValueError(
+                "--prefill-kv-cache-dequant-dtype does not apply to DSA NVFP4."
+            )
+        return
+
+    # NVFP4 MHA decode runs only on trtllm_mha, which is not batch-invariant. This
     # runs after the deterministic backend check, so reject the combination here
     # rather than silently switching decode to trtllm_mha.
     if cfg.enable_deterministic_inference:
@@ -289,6 +303,24 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "the unified MHA pool does not allocate FP4 block scales or "
                 "the prefill dequant workspace."
             )
+
+        if "dsa" in (attention_backend, prefill_backend, decode_backend):
+            if cfg.enable_lmcache:
+                raise ValueError("DSA NVFP4 does not support LMCache.")
+            if not (
+                uses_mla
+                and cfg.kv_cache_dtype == "nvfp4"
+                and supports_glm_dsa_nvfp4(model_config_of(server_args).hf_config)
+                and attention_backend == prefill_backend == decode_backend == "dsa"
+                and cfg.dsa_prefill_backend
+                == cfg.dsa_decode_backend
+                == "flashinfer_sparse_mla"
+            ):
+                raise ValueError(
+                    "DSA NVFP4 requires GLM on SM120/SM121 and flashinfer_sparse_mla "
+                    "for both prefill and decode."
+                )
+            return
 
         # SM100 trtllm_mha owns physical, kernel-native NVFP4 scales. The
         # transfer and host-tier pools do not preserve that layout yet. Keep
