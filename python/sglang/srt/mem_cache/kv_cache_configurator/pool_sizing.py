@@ -614,8 +614,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             )
             per_layer_bytes = kv_cache_dim * kv_size
             cell_size = per_layer_bytes * effective_num_layers
-            if is_float4_e2m1fn_x2(kv_cache_dtype):
-                # kv_scale_buffer
+            is_dsa = is_deepseek_dsa(model_config.hf_config)
+            # Packed DSA widths already include the block scales and BF16 RoPE.
+            if not is_dsa and is_float4_e2m1fn_x2(kv_cache_dtype):
                 scale_block_size = 16
                 cell_size = (cell_size // 2) + (
                     (
@@ -626,8 +627,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     * kv_size
                 )
 
-            # Add indexer KV cache overhead for DSA models (DeepSeek V3.2)
-            if is_deepseek_dsa(model_config.hf_config):
+            if is_dsa:
                 # The index-K buffer is replicated under DCP while the latent KV
                 # shards, so this term is short by dcp_size without the scale.
                 indexer_cell_size = self._compute_dsa_indexer_cell_size(
